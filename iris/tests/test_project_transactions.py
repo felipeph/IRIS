@@ -388,3 +388,50 @@ def test_reconcile_prunes_stale_bird_identification_paths(mock_projects_dir):
     assert [r[0] for r in rows] == [new_path]
 
 
+def test_reconcile_handles_legacy_and_empty_project_dbs(mock_projects_dir):
+    """Garante que reconcile_all_projects_with_central tolera bancos vazios ou legados sem todas as tabelas."""
+    from src.core.project import reconcile_all_projects_with_central
+    from src.core.project_mixins.schema import SHARED_TABLES_DDL
+
+    # 1. Banco vazio (0 tabelas)
+    empty_db = mock_projects_dir / "empty_legacy.db"
+    with sqlite3.connect(empty_db):
+        pass
+
+    # 2. Banco legado v1 contendo apenas timelapses (sem bird_identifications, edited_videos, astro_*)
+    legacy_db = mock_projects_dir / "legacy_v1.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(SHARED_TABLES_DDL[0])
+        conn.execute(
+            """
+            INSERT INTO timelapses (project_name, sequence_dir, output_video_path, photo_count, fps)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("legacy_v1", "seq_legacy", "/exports/legacy_tl.mp4", 60, 30),
+        )
+        conn.commit()
+
+    results = reconcile_all_projects_with_central()
+
+    assert results["empty_legacy"] == {
+        "timelapses": 0,
+        "edited_videos": 0,
+        "astro_stacks": 0,
+        "astro_sharpens": 0,
+        "bird_identifications": 0,
+    }
+    assert results["legacy_v1"]["timelapses"] == 1
+    assert results["legacy_v1"]["edited_videos"] == 0
+    assert results["legacy_v1"]["astro_stacks"] == 0
+    assert results["legacy_v1"]["astro_sharpens"] == 0
+    assert results["legacy_v1"]["bird_identifications"] == 0
+
+    central_db = mock_projects_dir / "iris_central.db"
+    with sqlite3.connect(central_db) as conn:
+        tl_rows = conn.execute(
+            "SELECT output_video_path FROM timelapses WHERE project_name=?",
+            ("legacy_v1",),
+        ).fetchall()
+    assert [r[0] for r in tl_rows] == ["/exports/legacy_tl.mp4"]
+
+

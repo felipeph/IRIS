@@ -461,88 +461,99 @@ def reconcile_project_with_central(
 
     with p_mod.get_attached_project_connection(project_db_file, central_db_file) as conn:
         cursor = conn.cursor()
-        
-        cursor.execute("""
-            INSERT OR REPLACE INTO central.timelapses (
-                project_name, sequence_dir, output_video_path, photo_count,
-                fps, frames_per_image, resolution, crop_mode, encoder,
-                duration_seconds, speedup_factor, youtube_video_id, youtube_url,
-                youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
-            )
-            SELECT 
-                project_name, sequence_dir, output_video_path, photo_count,
-                fps, frames_per_image, resolution, crop_mode, encoder,
-                duration_seconds, speedup_factor, youtube_video_id, youtube_url,
-                youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
-            FROM main.timelapses
-        """)
-        stats["timelapses"] = cursor.rowcount
+        existing_tables = {
+            row[0]
+            for row in cursor.execute(
+                "SELECT name FROM main.sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO central.edited_videos (
-                project_name, source_video_paths, output_video_path, mode,
-                clip_count, speed_factor, orig_fps, target_fps, orig_resolution,
-                target_resolution, trim_start_sec, trim_end_sec, audio_stripped,
-                duration_seconds, encoder, youtube_video_id, youtube_url,
-                youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
-            )
-            SELECT
-                project_name, source_video_paths, output_video_path, mode,
-                clip_count, speed_factor, orig_fps, target_fps, orig_resolution,
-                target_resolution, trim_start_sec, trim_end_sec, audio_stripped,
-                duration_seconds, encoder, youtube_video_id, youtube_url,
-                youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
-            FROM main.edited_videos
-        """)
-        stats["edited_videos"] = cursor.rowcount
+        if "timelapses" in existing_tables:
+            cursor.execute("""
+                INSERT OR REPLACE INTO central.timelapses (
+                    project_name, sequence_dir, output_video_path, photo_count,
+                    fps, frames_per_image, resolution, crop_mode, encoder,
+                    duration_seconds, speedup_factor, youtube_video_id, youtube_url,
+                    youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
+                )
+                SELECT 
+                    project_name, sequence_dir, output_video_path, photo_count,
+                    fps, frames_per_image, resolution, crop_mode, encoder,
+                    duration_seconds, speedup_factor, youtube_video_id, youtube_url,
+                    youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
+                FROM main.timelapses
+            """)
+            stats["timelapses"] = cursor.rowcount
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO central.astro_stacks (
-                project_name, session_dir, raw_count, keep_percents, output_dir,
-                output_tiff_paths_json, crop_size, shared_gain, status, metadata_json, elapsed_seconds, created_at, updated_at
-            )
-            SELECT
-                project_name, session_dir, raw_count, keep_percents, output_dir,
-                output_tiff_paths_json, crop_size, shared_gain, status, metadata_json, elapsed_seconds, created_at, updated_at
-            FROM main.astro_stacks
-        """)
-        stats["astro_stacks"] = cursor.rowcount
+        if "edited_videos" in existing_tables:
+            cursor.execute("""
+                INSERT OR REPLACE INTO central.edited_videos (
+                    project_name, source_video_paths, output_video_path, mode,
+                    clip_count, speed_factor, orig_fps, target_fps, orig_resolution,
+                    target_resolution, trim_start_sec, trim_end_sec, audio_stripped,
+                    duration_seconds, encoder, youtube_video_id, youtube_url,
+                    youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
+                )
+                SELECT
+                    project_name, source_video_paths, output_video_path, mode,
+                    clip_count, speed_factor, orig_fps, target_fps, orig_resolution,
+                    target_resolution, trim_start_sec, trim_end_sec, audio_stripped,
+                    duration_seconds, encoder, youtube_video_id, youtube_url,
+                    youtube_privacy, status, metadata_json, local_file_deleted, created_at, updated_at
+                FROM main.edited_videos
+            """)
+            stats["edited_videos"] = cursor.rowcount
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO central.astro_sharpens (
-                project_name, source_stack_path, preset, output_tiff_path, output_png_path,
-                status, metadata_json, elapsed_seconds, created_at, updated_at
-            )
-            SELECT
-                project_name, source_stack_path, preset, output_tiff_path, output_png_path,
-                status, metadata_json, elapsed_seconds, created_at, updated_at
-            FROM main.astro_sharpens
-        """)
-        stats["astro_sharpens"] = cursor.rowcount
+        if "astro_stacks" in existing_tables:
+            cursor.execute("""
+                INSERT OR REPLACE INTO central.astro_stacks (
+                    project_name, session_dir, raw_count, keep_percents, output_dir,
+                    output_tiff_paths_json, crop_size, shared_gain, status, metadata_json, elapsed_seconds, created_at, updated_at
+                )
+                SELECT
+                    project_name, session_dir, raw_count, keep_percents, output_dir,
+                    output_tiff_paths_json, crop_size, shared_gain, status, metadata_json, elapsed_seconds, created_at, updated_at
+                FROM main.astro_stacks
+            """)
+            stats["astro_stacks"] = cursor.rowcount
 
-        cursor.execute("""
-            DELETE FROM central.bird_identifications
-            WHERE project_name = ?
-              AND item_path NOT IN (
-                  SELECT item_path FROM main.bird_identifications WHERE project_name = ?
-              )
-        """, (project_name, project_name))
+        if "astro_sharpens" in existing_tables:
+            cursor.execute("""
+                INSERT OR REPLACE INTO central.astro_sharpens (
+                    project_name, source_stack_path, preset, output_tiff_path, output_png_path,
+                    status, metadata_json, elapsed_seconds, created_at, updated_at
+                )
+                SELECT
+                    project_name, source_stack_path, preset, output_tiff_path, output_png_path,
+                    status, metadata_json, elapsed_seconds, created_at, updated_at
+                FROM main.astro_sharpens
+            """)
+            stats["astro_sharpens"] = cursor.rowcount
 
-        cursor.execute("""
-            INSERT OR REPLACE INTO central.bird_identifications (
-                project_name, item_path, is_video, species_common, species_scientific,
-                confidence, top2_common, top2_scientific, top2_confidence,
-                top3_common, top3_scientific, top3_confidence, needs_review,
-                crop_saved_path, metadata_json, created_at, updated_at
-            )
-            SELECT
-                project_name, item_path, is_video, species_common, species_scientific,
-                confidence, top2_common, top2_scientific, top2_confidence,
-                top3_common, top3_scientific, top3_confidence, needs_review,
-                crop_saved_path, metadata_json, created_at, updated_at
-            FROM main.bird_identifications
-        """)
-        stats["bird_identifications"] = cursor.rowcount
+        if "bird_identifications" in existing_tables:
+            cursor.execute("""
+                DELETE FROM central.bird_identifications
+                WHERE project_name = ?
+                  AND item_path NOT IN (
+                      SELECT item_path FROM main.bird_identifications WHERE project_name = ?
+                  )
+            """, (project_name, project_name))
+
+            cursor.execute("""
+                INSERT OR REPLACE INTO central.bird_identifications (
+                    project_name, item_path, is_video, species_common, species_scientific,
+                    confidence, top2_common, top2_scientific, top2_confidence,
+                    top3_common, top3_scientific, top3_confidence, needs_review,
+                    crop_saved_path, metadata_json, created_at, updated_at
+                )
+                SELECT
+                    project_name, item_path, is_video, species_common, species_scientific,
+                    confidence, top2_common, top2_scientific, top2_confidence,
+                    top3_common, top3_scientific, top3_confidence, needs_review,
+                    crop_saved_path, metadata_json, created_at, updated_at
+                FROM main.bird_identifications
+            """)
+            stats["bird_identifications"] = cursor.rowcount
 
         conn.commit()
 
