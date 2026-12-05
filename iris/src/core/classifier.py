@@ -184,6 +184,53 @@ def _validate_segment(n_photos: int, ok_deltas: list[float], stalls: int, profil
 
     return True
 
+def _has_quantized_recovery(deltas: list[float], j: int, allowed: set[float], stall_max: float) -> bool:
+    """Verifica se o delta após `j` retorna à cadência regular em até 2 passos."""
+    n_deltas = len(deltas)
+    if j + 1 >= n_deltas or deltas[j + 1] in allowed:
+        return True
+    return j + 2 < n_deltas and deltas[j + 1] <= stall_max and deltas[j + 2] in allowed
+
+
+def _segment_cadence_seconds(photos: list[MediaMetadata], seg: TimelapseSegment) -> float:
+    """Calcula a cadência média (s/foto) de um segmento de timelapse."""
+    span = max(1, seg.end - seg.start)
+    return max(0.0, (photos[seg.end].timestamp - photos[seg.start].timestamp).total_seconds() / span)
+
+
+def _merge_adjacent_segments(
+    segments: list[TimelapseSegment],
+    photos: list[MediaMetadata],
+    shutters: list[float],
+    profile: TimelapseProfile,
+    skip: set[int],
+) -> list[TimelapseSegment]:
+    """Une segmentos adjacentes do mesmo perfil e cadência compatível separados por breve jitter/stall."""
+    if len(segments) <= 1:
+        return segments
+
+    merged: list[TimelapseSegment] = [segments[0]]
+    for curr in segments[1:]:
+        prev = merged[-1]
+        gap_photos = curr.start - prev.end - 1
+        if 0 <= gap_photos <= 3:
+            crosses_ineligible = any(
+                idx in skip or not profile.eligible(shutters[idx])
+                for idx in range(prev.end + 1, curr.start)
+            )
+            if not crosses_ineligible:
+                gap_seconds = (photos[curr.start].timestamp - photos[prev.end].timestamp).total_seconds()
+                cad_prev = _segment_cadence_seconds(photos, prev)
+                cad_curr = _segment_cadence_seconds(photos, curr)
+                cadences_compatible = abs(cad_prev - cad_curr) <= max(1.0, min(cad_prev, cad_curr) * 0.5)
+                max_gap_seconds = max(10.0, max(cad_prev, cad_curr) * profile.stall_factor_max)
+                if cadences_compatible and 0.0 <= gap_seconds <= max_gap_seconds:
+                    merged[-1] = TimelapseSegment(prev.start, curr.end, prev.profile)
+                    continue
+        merged.append(curr)
+    return merged
+
+
 def _scan_segments(
     photos: list[MediaMetadata],
     shutters: list[float],
@@ -240,11 +287,11 @@ def _scan_segments(
                 if d in allowed:
                     ok_deltas.append(d)
                     j += 1
-                elif k >= 1 and d == 0.0 and (j + 1 >= n_deltas or deltas[j + 1] in allowed):
+                elif k >= 1 and d == 0.0 and _has_quantized_recovery(deltas, j, allowed, stall_max):
                     # Foto duplicada ou colisão no mesmo segundo em cadência >= 1s
                     ok_deltas.append(d)
                     j += 1
-                elif float(k + 1) < d <= stall_max and (j + 1 >= n_deltas or deltas[j + 1] in allowed):
+                elif float(k + 1) < d <= stall_max and _has_quantized_recovery(deltas, j, allowed, stall_max):
                     stalls += 1
                     if stalls > max(2, int(profile.max_stall_fraction * (j - i + 1))):
                         break
@@ -317,7 +364,7 @@ def _scan_segments(
         else:
             i += 1
 
-    return segments
+    return _merge_adjacent_segments(segments, photos, shutters, profile, skip)
 
 def find_timelapse_segments(photos: list[MediaMetadata], config: dict | None = None) -> list[TimelapseSegment]:
     """

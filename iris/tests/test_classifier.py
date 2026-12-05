@@ -830,3 +830,135 @@ def test_classify_quantized_timelapse_with_isolated_buffer_stalls():
     assert len(items) == 250
     assert all(it.category == "timelapse" for it in items)
     assert "4_Timelapses" in str(items[0].relative_dest_dir)
+
+
+def _make_photo(
+    idx: int,
+    dt: datetime,
+    camera_make: str = "GoPro",
+    camera_model: str = "HERO5-Black",
+    shutter_str: str = "1/500",
+    prefix: str = "GOPRO",
+) -> MediaMetadata:
+    return MediaMetadata(
+        file_path=Path(f"{prefix}_{idx:05d}.JPG"),
+        is_video=False,
+        date_str=dt.strftime("%Y-%m-%d"),
+        time_str=dt.strftime("%H-%M-%S"),
+        timestamp=dt,
+        camera_model=camera_model,
+        camera_make=camera_make,
+        shutter_str=shutter_str,
+        original_stem=f"{prefix}_{idx:05d}",
+        extension="JPG",
+        is_raw=False,
+    )
+
+
+def test_classify_quantized_timelapse_consecutive_exif_jitter_stays_single_segment():
+    """
+    Reproduz o cenário real de timelapse ~0.75s (deltas 0s/1s) com dois deltas consecutivos
+    de 2s e um par 0s+3s: deve produzir um único segmento e uma única pasta destino.
+    """
+    base_time = datetime(2026, 12, 3, 11, 9, 27)
+    photos = []
+    curr = base_time
+    for i in range(750):
+        if i == 250:
+            curr += timedelta(seconds=2)
+        elif i == 251:
+            curr += timedelta(seconds=2)
+        elif i == 500:
+            curr += timedelta(seconds=0)
+        elif i == 501:
+            curr += timedelta(seconds=3)
+        elif i > 0:
+            curr += timedelta(seconds=0 if i % 3 == 0 else 1)
+        photos.append(_make_photo(i, curr))
+
+    items = classify_media_batch(photos)
+    assert len(items) == 750
+    assert all(it.category == "timelapse" for it in items)
+    dest_dirs = {str(it.relative_dest_dir) for it in items}
+    assert len(dest_dirs) == 1
+    assert "timelapse_11-09-27" in next(iter(dest_dirs))
+
+
+def test_merge_adjacent_timelapse_segments_across_brief_pause():
+    """
+    Dois segmentos adjacentes do mesmo perfil e cadência compatível separados por uma
+    pausa curta (ex: 6s entre fim e início) devem ser fundidos em um único timelapse.
+    """
+    base_time = datetime(2026, 12, 3, 10, 0, 0)
+    photos = []
+    curr = base_time
+    for i in range(440):
+        if i == 220:
+            curr += timedelta(seconds=6)
+        elif i > 0:
+            curr += timedelta(seconds=1)
+        photos.append(_make_photo(i, curr))
+
+    segments = find_timelapse_segments(photos)
+    assert len(segments) == 1
+    assert segments[0].start == 0
+    assert segments[0].end == 439
+
+
+def test_distinct_timelapse_segments_not_merged_when_far_apart_or_different_cadence():
+    """
+    Dois timelapses distintos (pausa longa de 2 minutos, ou cadências incompatíveis)
+    não devem ser fundidos.
+    """
+    base_time = datetime(2026, 12, 3, 10, 0, 0)
+    photos_far = []
+    curr = base_time
+    for i in range(440):
+        if i == 220:
+            curr += timedelta(seconds=120)
+        elif i > 0:
+            curr += timedelta(seconds=1)
+        photos_far.append(_make_photo(i, curr))
+
+    segs_far = find_timelapse_segments(photos_far)
+    assert len(segs_far) == 2
+
+    photos_diff_cad = []
+    curr = base_time
+    for i in range(440):
+        if i == 220:
+            curr += timedelta(seconds=10)
+        elif i > 220:
+            curr += timedelta(seconds=10)
+        elif i > 0:
+            curr += timedelta(seconds=1)
+        photos_diff_cad.append(_make_photo(i, curr))
+
+    segs_diff = find_timelapse_segments(photos_diff_cad)
+    assert len(segs_diff) == 2
+
+
+def test_normal_segments_not_merged_across_long_exposure_segment():
+    """
+    Segmentos normais separados por um segmento intermediário de longa exposição
+    não podem ser fundidos atravessando as fotos de longa exposição.
+    """
+    base_time = datetime(2026, 12, 3, 18, 0, 0)
+    photos = []
+    curr = base_time
+    idx = 0
+    for _ in range(210):
+        photos.append(_make_photo(idx, curr, shutter_str="1/200"))
+        curr += timedelta(seconds=1)
+        idx += 1
+    for _ in range(65):
+        photos.append(_make_photo(idx, curr, shutter_str="10"))
+        curr += timedelta(seconds=12)
+        idx += 1
+    for _ in range(210):
+        photos.append(_make_photo(idx, curr, shutter_str="1/200"))
+        curr += timedelta(seconds=1)
+        idx += 1
+
+    segs = find_timelapse_segments(photos)
+    assert [s.profile.name for s in segs] == ["normal", "long_exposure", "normal"]
