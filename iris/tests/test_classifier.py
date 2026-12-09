@@ -962,3 +962,115 @@ def test_normal_segments_not_merged_across_long_exposure_segment():
 
     segs = find_timelapse_segments(photos)
     assert [s.profile.name for s in segs] == ["normal", "long_exposure", "normal"]
+
+
+def test_classify_subsecond_timelapse_shifting_to_paired_2s_0s_jitter_keeps_initial_photos():
+    """
+    Reproduz o bug real da GoPro (~0.66s inicial com deltas 0s/1s migrando para ~0.85-0.95s
+    com pares 2s+0s e eventuais 2s isolados): todas as fotos devem compor um único timelapse,
+    sem enviar o prefixo inicial para 2_AlbunsDatas.
+    """
+    base_time = datetime(2026, 12, 9, 12, 46, 20)
+    photos = []
+    curr = base_time
+    # 550 fotos iniciais a ~0.67s (1, 1, 0, 1, 1, 0...)
+    for i in range(550):
+        if i > 0:
+            curr += timedelta(seconds=0 if i % 3 == 0 else 1)
+        photos.append(_make_photo(i, curr))
+
+    # 500 fotos seguintes com pares (2, 0), (1, 2, 1) e (0, 1)
+    tail_pattern = [2, 0, 2, 0, 1, 1, 0, 1, 1, 0, 2, 0, 1, 2, 1, 1, 0, 1, 1, 1]
+    for j in range(500):
+        curr += timedelta(seconds=tail_pattern[j % len(tail_pattern)])
+        photos.append(_make_photo(550 + j, curr))
+
+    items = classify_media_batch(photos)
+    assert len(items) == 1050
+    assert all(it.category == "timelapse" for it in items)
+    dest_dirs = {str(it.relative_dest_dir) for it in items}
+    assert len(dest_dirs) == 1
+    assert "timelapse_12-46-20" in next(iter(dest_dirs))
+
+
+def test_classify_quantized_timelapse_early_regime_shift_preserves_short_prefix():
+    """
+    Se a cadência migrar suavemente de k=0 (~0.66s) para k=1 (~1.1s) antes de atingir
+    min_photos (ex: na foto 60), o prefixo curto não deve ser descartado como avulsa.
+    """
+    base_time = datetime(2026, 12, 9, 13, 0, 0)
+    photos = []
+    curr = base_time
+    for i in range(60):
+        if i > 0:
+            curr += timedelta(seconds=0 if i % 3 == 0 else 1)
+        photos.append(_make_photo(i, curr))
+
+    for j in range(250):
+        # Cadência ~1.125s (deltas 1s e 2s sem 0s)
+        curr += timedelta(seconds=2 if j % 8 == 0 else 1)
+        photos.append(_make_photo(60 + j, curr))
+
+    items = classify_media_batch(photos)
+    assert len(items) == 310
+    assert all(it.category == "timelapse" for it in items)
+
+
+def test_scan_segments_preserves_valid_prefix_when_stall_limit_exceeded():
+    """
+    Quando um segmento válido (Caso A quantizado ou Caso B contínuo) encontra excesso
+    de stalls no final, o estouro do limite não pode contaminar stall_fraction e descartar
+    o prefixo válido anterior.
+    """
+    # Caso A (quantizado 1.5s) seguido por região ruidosa de stalls de 4s
+    t0 = datetime(2026, 12, 9, 14, 0, 0)
+    quant_photos = []
+    curr = t0
+    for i in range(240):
+        if i > 0:
+            curr += timedelta(seconds=1 if i % 2 == 1 else 2)
+        quant_photos.append(_make_photo(i, curr))
+    for k in range(30):
+        curr += timedelta(seconds=4 if k % 2 == 0 else 1)
+        quant_photos.append(_make_photo(240 + k, curr))
+
+    q_segs = find_timelapse_segments(quant_photos)
+    assert len(q_segs) == 1
+    assert q_segs[0].start == 0
+    assert q_segs[0].end >= 239
+
+    # Caso B (contínuo 10s) seguido por região ruidosa de stalls de 25s
+    cont_photos = []
+    curr = t0
+    for i in range(240):
+        if i > 0:
+            curr += timedelta(seconds=10)
+        cont_photos.append(_make_photo(i, curr))
+    for k in range(30):
+        curr += timedelta(seconds=25 if k % 2 == 0 else 10)
+        cont_photos.append(_make_photo(240 + k, curr))
+
+    c_segs = find_timelapse_segments(cont_photos)
+    assert len(c_segs) == 1
+    assert c_segs[0].start == 0
+    assert c_segs[0].end >= 239
+
+
+def test_distinct_quantized_cadences_not_merged_when_mean_incompatible():
+    """
+    Um timelapse de ~0.5s seguido imediatamente por um de ~2.5s possui mudança real
+    de cadência e deve permanecer separado em dois segmentos.
+    """
+    base_time = datetime(2026, 12, 9, 15, 0, 0)
+    photos = []
+    curr = base_time
+    for i in range(250):
+        if i > 0:
+            curr += timedelta(seconds=0 if i % 2 == 1 else 1)
+        photos.append(_make_photo(i, curr))
+    for j in range(250):
+        curr += timedelta(seconds=2 if j % 2 == 0 else 3)
+        photos.append(_make_photo(250 + j, curr))
+
+    segs = find_timelapse_segments(photos)
+    assert len(segs) == 2

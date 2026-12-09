@@ -192,6 +192,59 @@ def _has_quantized_recovery(deltas: list[float], j: int, allowed: set[float], st
     return j + 2 < n_deltas and deltas[j + 1] <= stall_max and deltas[j + 2] in allowed
 
 
+def _is_paired_subsecond_jitter(
+    deltas: list[float],
+    shutters: list[float],
+    profile: TimelapseProfile,
+    skip: set[int],
+    i: int,
+    j: int,
+) -> bool:
+    """Reconhece delta 2.0s em k=0 quando compensado por 0.0s adjacente (média 1s/foto)."""
+    if deltas[j] != 2.0:
+        return False
+    if j > i and deltas[j - 1] == 0.0:
+        return True
+    next_idx = j + 2
+    return (
+        j + 1 < len(deltas)
+        and deltas[j + 1] == 0.0
+        and next_idx < len(shutters)
+        and next_idx not in skip
+        and profile.eligible(shutters[next_idx])
+    )
+
+
+def _try_adapt_quantized_regime(
+    deltas: list[float],
+    shutters: list[float],
+    profile: TimelapseProfile,
+    skip: set[int],
+    j: int,
+    win_size: int,
+    current_k: int,
+    initial_k: int,
+    initial_mean: float,
+) -> tuple[int, set[float], float] | None:
+    """Verifica se a janela à frente mudou suavemente para um regime quantizado vizinho."""
+    n_deltas = len(deltas)
+    if (n_deltas - j) < 4:
+        return None
+    next_win = deltas[j : min(n_deltas, j + win_size)]
+    win_end_photo = min(len(shutters) - 1, j + len(next_win))
+    if any(idx in skip or not profile.eligible(shutters[idx]) for idx in range(j, win_end_photo + 1)):
+        return None
+    is_q_new, k_new = _is_quantized_cadence_window(next_win, profile)
+    if not is_q_new or k_new == current_k or abs(k_new - initial_k) > 1:
+        return None
+    new_mean = sum(next_win) / len(next_win)
+    if abs(new_mean - initial_mean) > max(0.75, initial_mean * 0.4):
+        return None
+    new_allowed = {float(k_new), float(k_new + 1)}
+    new_stall_max = max(float(k_new + 2), float(k_new + 1) * profile.stall_factor_max)
+    return k_new, new_allowed, new_stall_max
+
+
 def _segment_cadence_seconds(photos: list[MediaMetadata], seg: TimelapseSegment) -> float:
     """Calcula a cadência média (s/foto) de um segmento de timelapse."""
     span = max(1, seg.end - seg.start)
@@ -274,6 +327,9 @@ def _scan_segments(
         # Caso A: Cadência Quantizada em segundos inteiros (ex: 0s/1s, 1s/2s, 2s/3s)
         is_quant, k = _is_quantized_cadence_window(window, profile) if profile.name == "normal" else (False, 0)
         if is_quant:
+            initial_k = k
+            max_k = k
+            initial_mean = sum(window) / len(window)
             allowed = {float(k), float(k + 1)}
             stall_max = max(float(k + 2), float(k + 1) * profile.stall_factor_max)
             j = i
@@ -291,13 +347,30 @@ def _scan_segments(
                     # Foto duplicada ou colisão no mesmo segundo em cadência >= 1s
                     ok_deltas.append(d)
                     j += 1
-                elif float(k + 1) < d <= stall_max and _has_quantized_recovery(deltas, j, allowed, stall_max):
-                    stalls += 1
-                    if stalls > max(2, int(profile.max_stall_fraction * (j - i + 1))):
-                        break
+                elif k == 0 and _is_paired_subsecond_jitter(deltas, shutters, profile, skip, i, j):
+                    # Jitter simétrico de quantização em cadência sub-segundo (par 2s+0s = 1s/foto)
+                    ok_deltas.append(d)
                     j += 1
                 else:
-                    break
+                    adapted = (
+                        _try_adapt_quantized_regime(
+                            deltas, shutters, profile, skip, j, W, k, initial_k, initial_mean
+                        )
+                        if d <= stall_max
+                        else None
+                    )
+                    if adapted is not None:
+                        k, allowed, stall_max = adapted
+                        max_k = max(max_k, k)
+                        continue
+                    if float(k + 1) < d <= stall_max and _has_quantized_recovery(deltas, j, allowed, stall_max):
+                        next_stalls = stalls + 1
+                        if next_stalls > max(2, int(profile.max_stall_fraction * (j - i + 1))):
+                            break
+                        stalls = next_stalls
+                        j += 1
+                    else:
+                        break
             
             n_photos = j - i + 1
             if n_photos >= profile.min_photos:
@@ -306,7 +379,7 @@ def _scan_segments(
                 stall_fraction = stalls / total_deltas
                 mean_d = sum(ok_deltas) / len(ok_deltas) if ok_deltas else 0.0
                 
-                max_bound = float(k + 1) if k > 0 else 1.0
+                max_bound = float(max_k + 1) if max_k > 0 else 1.0
                 if (reg_fraction >= profile.min_regular_fraction and 
                     stall_fraction <= profile.max_stall_fraction and 
                     profile.min_interval <= mean_d <= max_bound):
@@ -350,9 +423,10 @@ def _scan_segments(
                         regular_anchor = cand
                 j += 1
             elif _is_isolated_stall(deltas, j, regular_anchor, tol, profile):
-                stalls += 1
-                if stalls > max(2, int(profile.max_stall_fraction * (j - i + 1))):
+                next_stalls = stalls + 1
+                if next_stalls > max(2, int(profile.max_stall_fraction * (j - i + 1))):
                     break
+                stalls = next_stalls
                 j += 1
             else:
                 break
